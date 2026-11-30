@@ -465,13 +465,16 @@ def _gePerViewDurationsMs(ds, views, frameMs):
 
 
 def _medisoViewTimes(rotation, views):
-    """Mediso ('MEDISO-1' block in the rotation item): start and end date-time of every view."""
+    """Mediso ('MEDISO-1' block in the rotation item): start and end date-time of every view.
+    A gated file lists them for every frame (views x gates), which is kept as is: callers use the
+    earliest start and latest end, so the gated and the ungated file of one acquisition get the same
+    start (Mediso AnyScan stores both in one series)."""
     from .quantification import parseDicomDateTime
-    if rotation is None:
+    if rotation is None or not views:
         return None
     starts = _asList(_privateElement(rotation, 0x0009, "MEDISO-1", 0x27))
     ends = _asList(_privateElement(rotation, 0x0009, "MEDISO-1", 0x28))
-    if len(starts) != views or len(ends) != views:
+    if not starts or len(starts) != len(ends) or len(starts) % views:
         return None
     starts = [parseDicomDateTime(dt=str(v)) for v in starts]
     ends = [parseDicomDateTime(dt=str(v)) for v in ends]
