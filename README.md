@@ -68,6 +68,23 @@ Author: Burak Demir, MD, FEBNM
   heart's own motion between gates) is corrected.
 - **CT attenuation correction**: a CT of the same study (same frame of reference) is found
   automatically, or picked from a folder; it is also shown fused with the SPECT.
+- **CT from the DICOM database, registered to the SPECT** (blue *CT from database...* button in the
+  Attenuation correction box): a window with drop-down lists of the patients, their studies with a CT and
+  the CT series, filled from Slicer's DICOM database (the database Castor uses while it is active), so a CT
+  of another study can be used, e.g. the perfusion study's CT for a ventilation SPECT acquired without one.
+  The CT is shown in axial, coronal and sagittal planes over a quick reconstruction of the SPECT without
+  attenuation or scatter correction (OSEM 4 x 8, Gaussian 10 mm). A CT of the SPECT's own study (same frame
+  of reference or same study) is used as the scanner placed it and is not registered. A CT of another study
+  is registered automatically: rigid, mutual information, coarse to fine down to 4 mm, with the
+  multi-resolution engine of EasyReg (Taranis), starting with the centres of the two images aligned (or the current
+  position, or a search of the head-feet position; chosen in the window). It can then be corrected
+  by hand: left mouse drag moves the CT, right mouse drag rotates it in that view, or type the shifts and
+  rotations; *Center volume* puts the CT's centre on the SPECT field, *Revert changes* goes back to where the
+  CT was when it was chosen. *Use this CT* writes the moved CT as a new DICOM series (its grid moved with it, the SPECT's
+  frame of reference, kept for 7 days in Slicer's temporary folder) that is used for attenuation correction
+  and the CT views like any CT; the registration is stored on the volume (`SPECTRecon.CTRegistration`,
+  `SPECTRecon.CTSourceSeries`). The window remembers the accepted position while the reconstruction window
+  is open.
 - **Scatter correction** with dual or triple energy windows, chosen from the acquisition's windows.
   The dual window weight is automatic (0.5 x photopeak width / lower window width) or can be set
   by hand, e.g. 1.1 to match GE Xeleris' "Scatter weight for Tc99m".
@@ -160,9 +177,14 @@ DICOMSpectRecon/
     motion.py                  motion detection and projection shifts
     motiondialog.py            motion correction window
     display.py                 in-memory previews
+    sitkreg.py                 multi-resolution rigid registration engine (copy of EasyReg's)
+    ctregistration.py          CT of another study: geometry, preview planes, registered CT as DICOM, database lists
+    ctregdialog.py             CT from the database and registration window
     dialog.py                  reconstruction window
   Resources/Icons/
 ```
+
+Tests without Slicer: `python -m pytest Testing/test_ctregistration.py` (numpy, scipy, SimpleITK, pydicom).
 
 Without building, add the inner `DICOMSpectRecon` folder to *Edit > Application Settings > Modules >
 Additional module paths* and restart Slicer.

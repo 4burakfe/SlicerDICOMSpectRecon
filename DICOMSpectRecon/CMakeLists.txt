@@ -13,6 +13,9 @@ set(MODULE_PYTHON_SCRIPTS
   ${MODULE_NAME}Lib/motion.py
   ${MODULE_NAME}Lib/motiondialog.py
   ${MODULE_NAME}Lib/display.py
+  ${MODULE_NAME}Lib/sitkreg.py
+  ${MODULE_NAME}Lib/ctregistration.py
+  ${MODULE_NAME}Lib/ctregdialog.py
   ${MODULE_NAME}Lib/dialog.py
   )
 

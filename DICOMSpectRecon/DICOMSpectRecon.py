@@ -564,7 +564,8 @@ def _reloadLibInDeveloperMode():
         import sys
         # Dependency order; reload each one before importing the next, so a module is never
         # first imported against a stale (not yet reloaded) dependency
-        for name in ("nmdata", "quantification", "reconstruction", "display", "dialog"):
+        for name in ("nmdata", "quantification", "reconstruction", "display", "sitkreg", "ctregistration",
+                     "ctregdialog", "dialog"):
             fullName = f"DICOMSpectReconLib.{name}"
             if fullName in sys.modules:
                 importlib.reload(sys.modules[fullName])

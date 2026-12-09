@@ -19,6 +19,7 @@ from .reconstruction import (ALGORITHM_BSREM, ALGORITHM_FBP, ALGORITHM_OSEM, ALG
                              pytomographyVersion, scaleCounts, scatterDescription)
 from .lowmemory import MEMORY_AUTO, MEMORY_MODES
 from . import collimators
+from .ctregistration import REGISTERED_PREFIX
 from . import display
 from . import motion
 from . import quantification as quant
@@ -47,6 +48,12 @@ RR_CUTOFFS = (0.5, 0.4)
 DEFAULT_BETAS = {False: (0.2, 0.4), True: (0.0, 0.2)}
 DEFAULTS_SETTINGS_KEY = "SPECTRecon/DialogDefaults"  # JSON of the saved side panel settings
 FWHM_TOOLTIP = "Gaussian full width at half maximum (FWHM = 2.355 x sigma)"
+# Quick reconstruction without attenuation correction shown in the CT registration window (and registered to)
+NAC_ITERATIONS = 4
+NAC_SUBSETS = 8
+NAC_FWHM_MM = 10.0
+CT_DATABASE_BUTTON_STYLE = ("QPushButton { background-color: #1f6fb2; color: white; font-weight: bold; "
+                            "padding: 3px 8px; } QPushButton:disabled { background-color: #5f7f9a; }")
 
 
 def _slider(minimum, maximum, step, decimals, value, suffix="", toolTip=""):
@@ -343,6 +350,10 @@ class SpectReconDialog:
         self.acUserSet = False       # true once the user touches the AC checkbox
         self.ctPreviewFailed = False # CT could not be shown in the preview (AC is unaffected)
         self.ctCleaned = False       # ctFiles already filtered/sorted by cleanCtFiles
+        self.nacImage = None         # quick non-attenuation-corrected recon for the CT registration window
+        self.nacKey = None
+        self.ctRegistrations = {}    # first file of a registered CT series -> details (stored on the volume)
+        self.ctRegistrationState = {}  # what the CT registration window starts from when it is opened again
         self.rawProjection = None    # cached pixel data and frame vectors for the preview
         self._petTable = None        # PET-DICOM colours, read once
 
@@ -808,6 +819,15 @@ class SpectReconDialog:
         self.ctBrowseButton.setAutoDefault(False)
         self.ctBrowseButton.setToolTip("Choose a folder with the CT series manually")
         self.ctBrowseButton.connect("clicked()", self.onBrowseCt)
+        self.ctDatabaseButton = qt.QPushButton("CT from database...")
+        self.ctDatabaseButton.setAutoDefault(False)
+        self.ctDatabaseButton.setStyleSheet(CT_DATABASE_BUTTON_STYLE)
+        self.ctDatabaseButton.setToolTip(
+            "Pick the patient, study and CT series from the DICOM database (also a CT of another study, e.g. the "
+            "perfusion CT for a ventilation SPECT without its own). A CT of another study is registered to a quick "
+            "reconstruction without attenuation correction (rigid), with manual correction; a CT of this study is "
+            "used as it is.")
+        self.ctDatabaseButton.connect("clicked()", self.onCtFromDatabase)
         self.showOnCtCheckBox = qt.QCheckBox("Show on CT")
         self.showOnCtCheckBox.setChecked(True)
         self.showOnCtCheckBox.setToolTip("After loading: load the CT into Slicer (if it is not loaded yet) "
@@ -815,9 +835,10 @@ class SpectReconDialog:
         acForm.addWidget(self.acCheckBox, 0, 0, 1, 2)
         acForm.addWidget(self.ctCombo, 1, 0, 1, 2)
         acForm.addWidget(self.acNote, 2, 0, 1, 2)
-        acForm.addWidget(self.ctBrowseButton, 3, 0)
-        acForm.addWidget(self.showOnCtCheckBox, 3, 1)
-        acForm.setRowStretch(4, 1)
+        acForm.addWidget(self.ctDatabaseButton, 3, 0)
+        acForm.addWidget(self.ctBrowseButton, 3, 1)
+        acForm.addWidget(self.showOnCtCheckBox, 4, 0, 1, 2)
+        acForm.setRowStretch(5, 1)
 
         scatterGroup, scatterForm = _group("Scatter correction")
         self.scatterCheckBox = qt.QCheckBox("Energy window scatter")
@@ -1426,13 +1447,14 @@ class SpectReconDialog:
         self.ctCombo.setVisible(bool(self.ctCandidates))
         if not hasCt:
             self.acCheckBox.setChecked(False)
-            self.acNote.setText("<i>no CT found in this study - pick a CT folder to enable</i>")
+            self.acNote.setText("<i>no CT found in this study - choose one from the database (another study is "
+                                "registered) or a folder</i>")
             self.acCheckBox.setToolTip("No CT series was found for this SPECT study")
         else:
             if not self.acUserSet:
                 self.acCheckBox.setChecked(True)  # a CT is available, so correct by default
             text = f"{len(self.ctFiles)} CT slices, {self.ctMatchType}"
-            if self.ctMatchType != "same frame of reference":
+            if self.ctMatchType != "same frame of reference" and not self.ctMatchType.startswith(REGISTERED_PREFIX):
                 # Not registered by the scanner: attenuation correction may be misaligned
                 self.acNote.setText(f"<span style='color:#d08000'>&#9888; {text}</span>")
             else:
@@ -1571,7 +1593,7 @@ class SpectReconDialog:
         if self.logic is not None:
             self.logic.ctFiles = files
             self.logic.attenuationMap = None
-        if "manually" in matchType or "unrelated" in matchType:
+        if "manually" in matchType or "unrelated" in matchType or "not registered" in matchType:
             self.log("WARNING: this CT is not registered to the SPECT by the scanner - "
                      "check the fusion view for misalignment before trusting attenuation correction.")
         self._updateCtState()
@@ -1623,6 +1645,92 @@ class SpectReconDialog:
         self.ctCombo.setCurrentIndex(len(self.ctCandidates) - 1)
         self.ctCombo.blockSignals(False)
         self._useCtSeries(ctFiles, match, label)
+
+    # ---------------- CT from the DICOM database, registered to the SPECT ----------------
+    def _nacImageForRegistration(self):
+        """Quick OSEM reconstruction without attenuation or scatter correction (smoothed), the image the CT is
+        registered to. Cached until the photopeak window or the motion correction changes. None if it failed."""
+        params = self.currentParams()
+        key = (params["indexPeak"], params["motion"])
+        if self.nacImage is not None and self.nacKey == key and self.logic is not None:
+            return self.nacImage
+        self._setBusy(True)
+        try:
+            self._ensureLogic(params)
+            subsets = max(1, min(NAC_SUBSETS, self.logic.nViews))
+            self.log(f"Reconstruction without attenuation correction for the CT registration (OSEM "
+                     f"{NAC_ITERATIONS} x {subsets}, no scatter correction or resolution recovery, Gaussian "
+                     f"{NAC_FWHM_MM:g} mm)...")
+            image, _ = self.logic.reconstruct(NAC_ITERATIONS, subsets, False, None, algorithm=ALGORITHM_OSEM)
+            image = applyFilter(image, {"filter": "Gaussian", "fwhm": NAC_FWHM_MM, "cutoff": 0.0, "order": 0},
+                                self.log)
+            self.nacImage, self.nacKey = image, key
+            return image
+        except ReconstructionAborted:
+            self.log("Stopped by user.")
+            return None
+        except Exception as e:
+            self.log(f"ERROR: the reconstruction for the CT registration failed: {e}")
+            logging.error(traceback.format_exc())
+            return None
+        finally:
+            self._setBusy(False)
+
+    def onCtFromDatabase(self):
+        """Pick a CT from the DICOM database (any study of the patient); a CT of another study is registered to
+        the SPECT in its own window, and the registered copy is then used like any CT."""
+        if self.busy:
+            return
+        if getattr(slicer, "dicomDatabase", None) is None or not slicer.dicomDatabase.isOpen:
+            self.log("The DICOM database is not open.")
+            return
+        nac = self._nacImageForRegistration()
+        if nac is None:
+            return
+        from .ctregdialog import CtRegistrationWindow
+        self.stopProjCine()
+        try:
+            window = CtRegistrationWindow(self.dialog, self.inputDcm, nac, previous=self.ctRegistrationState,
+                                          log=self.log)
+            result = window.exec()
+            self.ctRegistrationState = {"seriesUID": (result or {}).get("seriesUID")
+                                        or self.ctRegistrationState.get("seriesUID"),
+                                        "matrices": window.matrices}
+        except Exception as e:
+            logging.error(traceback.format_exc())
+            self.log(f"ERROR: the CT registration window failed: {e}")
+            return
+        finally:
+            if self.cineCheckBox.checked and not self.busy:
+                self.startProjCine()
+        if not result:
+            return
+        if result["matrix"] is not None:
+            self.ctRegistrations[result["files"][0]] = {"details": result["details"],
+                                                        "seriesUID": result["seriesUID"]}
+            self.log(f"CT registered to the SPECT: {result['details']}")
+        chosen = set(result["files"])
+        for index, candidate in enumerate(self.ctCandidates):
+            if candidate["files"] and set(candidate["files"]) == chosen:
+                # already in the list (a CT of this study used as it is)
+                if index != self.ctCombo.currentIndex:
+                    self.ctCombo.setCurrentIndex(index)   # switches the CT (onCtSeriesChanged)
+                elif set(self.ctFiles or []) != chosen:
+                    self._useCtSeries(candidate["files"], candidate["match"], candidate["label"])
+                self._updateLoadState()
+                return
+        self.ctCandidates.append({"files": result["files"], "match": result["match"], "label": result["label"],
+                                  "rank": 3})
+        self.ctCombo.blockSignals(True)
+        self.ctCombo.addItem(result["label"])
+        self.ctCombo.setItemData(self.ctCombo.count - 1, result["label"], qt.Qt.ToolTipRole)
+        self.ctCombo.setCurrentIndex(len(self.ctCandidates) - 1)
+        self.ctCombo.blockSignals(False)
+        self._useCtSeries(result["files"], result["match"], result["label"])
+        if not self.acUserSet:
+            self.acCheckBox.setChecked(True)
+        self.log("Press Reconstruct to use this CT for attenuation correction.")
+        self._updateLoadState()
 
     # ---------------- panels, cine, wheel ----------------
     def _makePanel(self, gridLayout, title, row, column, withSlider=True):
@@ -2257,7 +2365,7 @@ class SpectReconDialog:
         self.cancelButton.setText("Stop" if busy else "Cancel")
         self.cancelButton.setEnabled(True)
         # The CT and photopeak must not change underneath a running reconstruction
-        for widget in (self.ctCombo, self.ctBrowseButton, self.peakCombo, self.saveDefaultsButton,
+        for widget in (self.ctCombo, self.ctBrowseButton, self.ctDatabaseButton, self.peakCombo, self.saveDefaultsButton,
                        self.restoreDefaultsButton, self.factoryDefaultsButton, self.motionButton):
             widget.setEnabled(not busy and not (widget is self.motionButton and self.bedFiles))
         for widget in (self.quantGroup, self.suvGroup):
@@ -2410,6 +2518,34 @@ class SpectReconDialog:
             collimators.psfParameters(psf["entry"], psf["energyKeV"])  # raises for an unusable collimator
         return params
 
+    def _ensureLogic(self, params):
+        """The reconstruction logic for the photopeak window and motion correction of params (made again, and the
+        cached reconstructions dropped, when they change), with the current CT and memory mode."""
+        if self.logic is None or self.logic.indexPeak != params["indexPeak"] or \
+                self.logic.motionKey != params["motion"]:
+            if self.logic is not None:
+                self.logic.cleanup()
+                self.logic = None
+            self.reconImage = None
+            self.reconKey = None
+            self.gateRawImages = []
+            self.gateRawStats = []
+            self.gateReconKey = None
+            self.nacImage = None
+            self.nacKey = None
+            if self.bedFiles:
+                self.logic = MultiBedLogic(self.bedFiles, self.log, self.ctFiles, params["indexPeak"],
+                                           progress=self._progress, shouldAbort=lambda: self.abortRequested)
+            else:
+                self.logic = SpectReconLogic(self.inputDcm, self.log, self.ctFiles, params["indexPeak"],
+                                             motion=self.motion, progress=self._progress,
+                                             shouldAbort=lambda: self.abortRequested)
+        if self.logic.ctFiles != self.ctFiles:
+            self.logic.ctFiles = self.ctFiles
+            self.logic.attenuationMap = None
+        # not part of the reconstruction key: every mode gives the same image
+        self.logic.memoryMode = self.memoryCombo.currentText
+
     def onApply(self):
         if self.busy:
             return False
@@ -2417,28 +2553,7 @@ class SpectReconDialog:
         params = self.currentParams()
         self._setBusy(True)
         try:
-            if self.logic is None or self.logic.indexPeak != params["indexPeak"] or \
-                    self.logic.motionKey != params["motion"]:
-                if self.logic is not None:
-                    self.logic.cleanup()
-                    self.logic = None
-                self.reconImage = None
-                self.reconKey = None
-                self.gateRawImages = []
-                self.gateRawStats = []
-                self.gateReconKey = None
-                if self.bedFiles:
-                    self.logic = MultiBedLogic(self.bedFiles, self.log, self.ctFiles, params["indexPeak"],
-                                               progress=self._progress, shouldAbort=lambda: self.abortRequested)
-                else:
-                    self.logic = SpectReconLogic(self.inputDcm, self.log, self.ctFiles, params["indexPeak"],
-                                                 motion=self.motion, progress=self._progress,
-                                                 shouldAbort=lambda: self.abortRequested)
-            if self.logic.ctFiles != self.ctFiles:
-                self.logic.ctFiles = self.ctFiles
-                self.logic.attenuationMap = None
-            # not part of the reconstruction key: every mode gives the same image
-            self.logic.memoryMode = self.memoryCombo.currentText
+            self._ensureLogic(params)
             params = self._validate(params)
 
             scatter = self.scatterArgument(params)
@@ -2501,6 +2616,10 @@ class SpectReconDialog:
             self.info.update(quantInfo)
             if params["attenuationCorrection"]:
                 self.info["CTMatch"] = self.ctMatchType
+                registration = self.ctRegistrations.get(self.ctFiles[0]) if self.ctFiles else None
+                if registration:
+                    self.info["CTRegistration"] = registration["details"]
+                    self.info["CTSourceSeries"] = registration["seriesUID"]
             if self.bedFiles:
                 self.info["Beds"] = len(self.bedFiles)
                 self.info["BedFiles"] = json.dumps(self.bedFiles)
